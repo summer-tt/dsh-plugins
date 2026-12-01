@@ -6,12 +6,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { apply } from '../lib/index.js'
 import {
   expandSpecial,
   isExternalQuery,
   listExternal,
   mountExternalFileReferences,
+  provideDraftExternalFileReferences,
   wrapFileReferences,
 } from '../lib/external-file-references.js'
 
@@ -231,4 +233,155 @@ test('mountExternalFileReferences：缺 inject 时旁路为 missing', () => {
   const ctx = { logger: { warn() {} } }
   const mount = mountExternalFileReferences(ctx, () => ({ enabled: true }))
   assert.equal(mount.status().provider, 'missing')
+})
+
+function mountDraftService(readSettings = () => ({ enabled: true })) {
+  let service
+  const effects = []
+  provideDraftExternalFileReferences({
+    provide(name, value) {
+      assert.equal(name, 'draftExternalFileReferences')
+      service = value
+    },
+    effect(register) { effects.push(register()) },
+  }, readSettings)
+  assert.ok(service)
+  return { service, dispose: () => effects.forEach((cleanup) => cleanup()) }
+}
+
+async function scopedTree(t) {
+  const dir = await makeTree()
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const parent = await fs.realpath(dir)
+  return { parent, workspace: { root: join(parent, 'sub'), excludedDirectories: ['.git', 'node_modules'] } }
+}
+
+test('apply registers the draft service without an Agent or the session fileReferences service', async (t) => {
+  const { parent } = await scopedTree(t)
+  let service
+  apply({
+    get(name) { return name === 'profileContext' ? { dir: parent } : undefined },
+    webServer: { register() { return () => {} } },
+    provide(name, value) {
+      assert.equal(name, 'draftExternalFileReferences')
+      service = value
+    },
+  })
+  assert.deepEqual(await service.list(`${parent}/a`, SIGNAL), [{ path: join(parent, 'a.md'), kind: 'file' }])
+})
+
+test('draft service consults the live switch and rejects retained calls after disposal', async (t) => {
+  const { parent, workspace } = await scopedTree(t)
+  let enabled = false
+  const { service, dispose } = mountDraftService(() => ({ enabled }))
+  const query = `${parent}/`
+  assert.equal(await service.list(query, SIGNAL), undefined)
+  assert.equal(await service.list(query, SIGNAL, workspace), undefined)
+  enabled = true
+  assert.deepEqual(await service.list(query, SIGNAL), await listExternal(query, SIGNAL))
+  assert.equal(await service.list('relative/file', SIGNAL, workspace), undefined)
+  assert.equal(await service.list('/bad\0path', SIGNAL, workspace), undefined)
+  assert.deepEqual(await service.list(`${parent}/does-not-exist/`, SIGNAL), [])
+  assert.deepEqual(await service.list(query, AbortSignal.abort(), workspace), [])
+  const pending = service.list(`${workspace.root}/`, SIGNAL, workspace)
+  enabled = false
+  assert.equal(await pending, undefined)
+  enabled = true
+  dispose()
+  assert.equal(await service.list(query, SIGNAL), undefined)
+})
+
+test('remote draft lists only in-root entries and excludes symlinks, traversal and ignored directories', async (t) => {
+  const { parent, workspace } = await scopedTree(t)
+  const { root } = workspace
+  const { service } = mountDraftService()
+  await fs.mkdir(join(root, 'nested'))
+  await fs.mkdir(join(root, '.git'))
+  await fs.mkdir(join(root, 'node_modules'))
+  await fs.writeFile(join(root, 'z.md'), 'workspace')
+  await fs.symlink(parent, join(root, 'outside'), 'dir')
+  await fs.symlink(join(root, 'nested'), join(root, 'inside'), 'dir')
+  await fs.symlink(join(parent, 'a.md'), join(root, 'outside.md'), 'file')
+  await fs.symlink(root, join(parent, 'alias'), 'dir')
+  const expected = [{ path: join(root, 'nested'), kind: 'directory' }, { path: join(root, 'z.md'), kind: 'file' }]
+  assert.deepEqual(await service.list(`${root}/`, SIGNAL, workspace), expected)
+  assert.deepEqual(await service.list(`${root}/z`, SIGNAL, workspace), [expected[1]])
+  for (const query of [`${root}/outside/`, `${root}/inside/`, `${root}/../`, `${root}/.git/`,
+    `${root}/node_modules/`, `${parent}/alias/`, `${root}-sibling/`]) {
+    assert.deepEqual(await service.list(query, SIGNAL, workspace), [], query)
+  }
+  const alias = join(parent, 'alias')
+  assert.deepEqual(await service.list(`${alias}/`, SIGNAL, { ...workspace, root: alias }), [])
+  assert.ok((await service.list(`${root}/`, SIGNAL)).some(({ path }) => path === join(root, 'outside')))
+})
+
+test('remote draft infers one browse-only child from the registered root without filesystem calls', async (t) => {
+  const { parent } = await scopedTree(t)
+  const root = join(parent, 'missing', 'node_modules')
+  const workspace = { root, excludedDirectories: ['node_modules'] }
+  const { service } = mountDraftService()
+  t.mock.method(fs, 'realpath', () => { throw new Error('unexpected realpath') })
+  t.mock.method(fs, 'readdir', () => { throw new Error('unexpected readdir') })
+  t.mock.method(fs, 'open', () => { throw new Error('unexpected open') })
+  assert.deepEqual(await service.list(`${parent}/mi`, SIGNAL, workspace), [
+    { path: dirname(root), kind: 'directory', browseOnly: true },
+  ])
+  assert.deepEqual(await service.list(`${dirname(root)}/`, SIGNAL, workspace), [
+    { path: root, kind: 'directory', browseOnly: true },
+  ])
+  assert.deepEqual(await service.list(`${parent}/unknown`, SIGNAL, workspace), [])
+  for (const key of ['realpath', 'readdir', 'open']) assert.equal(fs[key].mock.callCount(), 0)
+})
+
+test('remote draft expands the Host home only when it is associated with the registered root', async (t) => {
+  const { parent, workspace } = await scopedTree(t)
+  const { service } = mountDraftService()
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const savedHome = process.env[homeKey]
+  t.after(() => {
+    if (savedHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = savedHome
+  })
+  process.env[homeKey] = parent
+  await fs.writeFile(join(workspace.root, 'inside.md'), 'workspace')
+  const next = [{ path: workspace.root, kind: 'directory', browseOnly: true }]
+  assert.deepEqual(await service.list('~', SIGNAL, workspace), next)
+  assert.deepEqual(await service.list('~/', SIGNAL, workspace), next)
+  assert.deepEqual(await service.list(`~/${basename(workspace.root)}/`, SIGNAL, workspace), [
+    { path: join(workspace.root, 'inside.md'), kind: 'file' },
+  ])
+  assert.deepEqual(await service.list('~/a', SIGNAL), [{ path: join(parent, 'a.md'), kind: 'file' }])
+  process.env[homeKey] = workspace.root
+  assert.deepEqual(await service.list('~/i', SIGNAL, workspace), [
+    { path: join(workspace.root, 'inside.md'), kind: 'file' },
+  ])
+  process.env[homeKey] = join(parent, 'unrelated')
+  assert.deepEqual(await service.list('~/', SIGNAL, workspace), [])
+})
+
+test('remote draft discards rows when a directory or candidate is replaced during enumeration', async (t) => {
+  const { parent, workspace } = await scopedTree(t)
+  const { root } = workspace
+  const { service } = mountDraftService()
+  const nested = join(root, 'nested')
+  const file = join(nested, 'row.md')
+  await fs.mkdir(nested)
+  await fs.writeFile(file, 'inside')
+  const readdir = fs.readdir
+  const spy = t.mock.method(fs, 'readdir', async (...args) => {
+    const rows = await readdir(...args)
+    await fs.unlink(file)
+    await fs.symlink(join(parent, 'a.md'), file, 'file')
+    return rows
+  })
+  assert.deepEqual(await service.list(`${nested}/`, SIGNAL, workspace), [])
+  assert.equal(spy.mock.callCount(), 1)
+  spy.mock.mockImplementation(async (...args) => {
+    const rows = await readdir(...args)
+    await fs.rename(nested, join(root, 'moved'))
+    await fs.symlink(parent, nested, 'dir')
+    return rows
+  })
+  assert.deepEqual(await service.list(`${nested}/`, SIGNAL, workspace), [])
+  assert.equal(spy.mock.callCount(), 2)
 })

@@ -41,6 +41,7 @@ export interface HostContextLike {
   webServer: WebServerLike
   logger?: LoggerLike
   get(name: string): unknown
+  provide?(name: 'draftExternalFileReferences', service: DraftExternalFileReferences): () => void
   on?(event: string, listener: (...args: unknown[]) => void): unknown
   effect?(callback: () => void | (() => void), label?: string): unknown
   inject?(deps: string[], callback: (scope: unknown) => void | (() => void)): unknown
@@ -50,6 +51,27 @@ export interface HostContextLike {
 export interface FileReferenceCandidateLike {
   path: string
   kind: 'file' | 'directory'
+}
+
+export interface DraftExternalFileReference extends FileReferenceCandidateLike {
+  /** A lexical ancestor or the root itself when offered from its parent. */
+  browseOnly?: true
+}
+
+export interface DraftExternalWorkspace {
+  /** Canonical absolute workspace path verified by the caller. */
+  root: string
+  /** Basenames of directories to skip within the workspace. */
+  excludedDirectories: readonly string[]
+}
+
+export interface DraftExternalFileReferences {
+  /** Omit workspace for authenticated local calls. Undefined delegates unsupported queries. */
+  list(
+    query: string,
+    signal: AbortSignal,
+    workspace?: DraftExternalWorkspace,
+  ): Promise<undefined | readonly DraftExternalFileReference[]>
 }
 
 /** 宿主 `fileReferences` 服务中本插件依赖的方法（只声明 `list`）。 */

@@ -22,7 +22,7 @@
  * 包），所需类型在 types.ts 里结构化声明（与 dsh-enhancement 同款做法）。
  */
 import { registerControl } from './control.js'
-import { mountExternalFileReferences } from './external-file-references.js'
+import { mountExternalFileReferences, provideDraftExternalFileReferences } from './external-file-references.js'
 import { ConfigStore, configureStateDir } from './state.js'
 import type { HostContextLike } from './types.js'
 
@@ -61,5 +61,6 @@ export function apply(ctx: HostContextLike, rawConfig?: Config): void {
   const mount = mountExternalFileReferences(ctx, () => store.config)
   const disposeControl = registerControl(ctx, store, mount)
   ctx.effect?.(() => disposeControl, 'dsh-at-enhancement control API')
+  provideDraftExternalFileReferences(ctx, () => store.config)
   ctx.logger?.info?.(`[dsh-at-enhancement] state: ${store.statePath}`)
 }

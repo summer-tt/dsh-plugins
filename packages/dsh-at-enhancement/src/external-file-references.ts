@@ -17,11 +17,14 @@
  *
  * 本模块只用 `node:fs` / `node:path` / `node:os`，不 import 任何 `@deepseek-ai/*`。
  */
-import { promises as fs } from 'node:fs'
-import type { Dirent } from 'node:fs'
+import { constants, promises as fs } from 'node:fs'
+import type { Dirent, Stats } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type {
+  DraftExternalFileReference,
+  DraftExternalFileReferences,
+  DraftExternalWorkspace,
   FileReferenceCandidateLike,
   FileReferenceServiceLike,
   HostContextLike,
@@ -41,10 +44,10 @@ const WRAPPED = Symbol.for('dsh-at-enhancement.external-refs')
  * - `~/x` → `<home>/x`
  * - 其它 → 仅做反斜杠归一
  */
-export function expandSpecial(input: string): string {
+export function expandSpecial(input: string, home = homedir()): string {
   const normalized = input.replace(/\\/g, '/')
-  if (normalized === '~') return homedir()
-  if (normalized.startsWith('~/')) return homedir() + normalized.slice(1)
+  if (normalized === '~') return home
+  if (normalized.startsWith('~/')) return home + normalized.slice(1)
   return normalized
 }
 
@@ -71,6 +74,26 @@ function rankOf(name: string, fragment: string): number {
   return 2
 }
 
+function matchesFragment(name: string, fragment: string): boolean {
+  return (!name.startsWith('.') || fragment.startsWith('.')) &&
+    name.toLowerCase().includes(fragment.toLowerCase())
+}
+
+function splitQuery(expanded: string, home: string): { dir: string; fragment: string } {
+  if (expanded === home || expanded.endsWith('/')) return { dir: expanded, fragment: '' }
+  return { dir: dirname(expanded), fragment: basename(expanded) }
+}
+
+function sortCandidates(scored: ScoredCandidate[], fragment: string): void {
+  scored.sort((a, b) => {
+    const rankDiff = rankOf(a.name, fragment) - rankOf(b.name, fragment)
+    if (rankDiff !== 0) return rankDiff
+    if (a.name < b.name) return -1
+    if (a.name > b.name) return 1
+    return 0
+  })
+}
+
 /**
  * 逐级列出工作区外某个目录下的文件/目录候选。
  *
@@ -92,19 +115,8 @@ export async function listExternal(
   signal.throwIfAborted()
   if (query === '') return []
 
-  const expanded = expandSpecial(query)
-  let dir: string
-  let fragment: string
-  if (query === '~' || expanded === homedir()) {
-    dir = homedir()
-    fragment = ''
-  } else if (expanded.endsWith('/')) {
-    dir = expanded
-    fragment = ''
-  } else {
-    dir = dirname(expanded)
-    fragment = basename(expanded)
-  }
+  const home = homedir()
+  const { dir, fragment } = splitQuery(expandSpecial(query, home), home)
 
   let entries: Dirent[]
   try {
@@ -114,15 +126,12 @@ export async function listExternal(
     return []
   }
 
-  const wantsHidden = fragment.startsWith('.')
-  const needle = fragment.toLowerCase()
   const scored: ScoredCandidate[] = []
 
   for (const dirent of entries) {
     if (signal.aborted) return []
     const name = dirent.name
-    if (name.startsWith('.') && !wantsHidden) continue
-    if (needle !== '' && !name.toLowerCase().includes(needle)) continue
+    if (!matchesFragment(name, fragment)) continue
 
     let kind: FileReferenceCandidateLike['kind'] | null = null
     if (dirent.isDirectory()) {
@@ -143,19 +152,141 @@ export async function listExternal(
     scored.push({ path: join(dir, name), kind, name })
   }
 
-  scored.sort((a, b) => {
-    const rankDiff = rankOf(a.name, fragment) - rankOf(b.name, fragment)
-    if (rankDiff !== 0) return rankDiff
-    if (a.name < b.name) return -1
-    if (a.name > b.name) return 1
-    return 0
-  })
-
+  sortCandidates(scored, fragment)
   return scored.slice(0, maxResults).map(({ path, kind }) => ({ path, kind }))
+}
+
+function isWithin(root: string, path: string): boolean {
+  const delta = relative(root, path)
+  return delta !== '..' && !delta.startsWith(`..${sep}`) && !isAbsolute(delta)
+}
+
+function isFullyQualified(path: string): boolean {
+  return isAbsolute(path) && (process.platform !== 'win32' || /^[A-Za-z]:[\\/]/.test(path))
+}
+
+function kindOf(entry: Dirent | Stats): FileReferenceCandidateLike['kind'] | undefined {
+  if (entry.isDirectory()) return 'directory'
+  if (entry.isFile()) return 'file'
+  return undefined
+}
+
+async function canonicalDirectory(path: string): Promise<Stats | undefined> {
+  if (await fs.realpath(path) !== path) return undefined
+  const entry = await fs.lstat(path)
+  return entry.isDirectory() ? entry : undefined
+}
+
+function sameDirectory(a: Stats | undefined, b: Stats): boolean {
+  return a?.dev === b.dev && a.ino === b.ino
+}
+
+async function readScopedRows(
+  accessDir: string,
+  dir: string,
+  fragment: string,
+  excluded: ReadonlySet<string>,
+  signal: AbortSignal,
+): Promise<DraftExternalFileReference[]> {
+  const entries = await fs.readdir(accessDir, { withFileTypes: true })
+  const scored: ScoredCandidate[] = []
+  for (const entry of entries) {
+    if (signal.aborted) return []
+    const kind = kindOf(entry)
+    if (kind && (kind !== 'directory' || !excluded.has(entry.name)) && matchesFragment(entry.name, fragment)) {
+      scored.push({ path: join(dir, entry.name), kind, name: entry.name })
+    }
+  }
+  sortCandidates(scored, fragment)
+
+  const result: DraftExternalFileReference[] = []
+  for (const { path, kind, name } of scored) {
+    if (signal.aborted || result.length === DEFAULT_MAX_RESULTS) break
+    const entry = await fs.lstat(join(accessDir, name)).catch(() => undefined)
+    if (entry && kindOf(entry) === kind) result.push({ path, kind })
+  }
+  return result
+}
+
+async function listScopedExternal(
+  query: string,
+  signal: AbortSignal,
+  { root, excludedDirectories }: DraftExternalWorkspace,
+): Promise<DraftExternalFileReference[]> {
+  if (!isFullyQualified(root) || resolve(root) !== root || root.includes('\0')) return []
+  const home = homedir()
+  if (query.startsWith('~') && (!isFullyQualified(home) || (!isWithin(root, home) && !isWithin(home, root)))) {
+    return []
+  }
+  const expanded = expandSpecial(query, home)
+  if (!isFullyQualified(expanded) || expanded.split(/[\\/]/).includes('..')) return []
+
+  const { dir: rawDir, fragment } = splitQuery(expanded, home)
+  const dir = resolve(rawDir)
+  if (!isWithin(root, dir)) {
+    if (!isWithin(dir, root)) return []
+    const child = relative(dir, root).split(sep)[0]
+    return child.toLowerCase().includes(fragment.toLowerCase())
+      ? [{ path: join(dir, child), kind: 'directory', browseOnly: true }]
+      : []
+  }
+
+  const excluded = new Set(excludedDirectories)
+  if (relative(root, dir).split(sep).some((segment) => excluded.has(segment))) return []
+
+  try {
+    const rootBefore = await canonicalDirectory(root)
+    if (!rootBefore || signal.aborted) return []
+    const dirBefore = dir === root ? rootBefore : await canonicalDirectory(dir)
+    if (!dirBefore || signal.aborted) return []
+    // On Linux, enumerate and check children through the validated descriptor
+    // so replacing an intermediate path cannot redirect those filesystem calls.
+    const handle = process.platform === 'linux'
+      ? await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      : undefined
+    let rows: DraftExternalFileReference[]
+    try {
+      const accessDir = handle ? `/proc/self/fd/${handle.fd}` : dir
+      if (handle && (!sameDirectory(await handle.stat(), dirBefore) || await fs.realpath(accessDir) !== dir)) return []
+      if (signal.aborted) return []
+      rows = await readScopedRows(accessDir, dir, fragment, excluded, signal)
+    } finally {
+      await handle?.close()
+    }
+    if (signal.aborted || !sameDirectory(await canonicalDirectory(dir), dirBefore) ||
+        !sameDirectory(await canonicalDirectory(root), rootBefore)) return []
+    return rows
+  } catch {
+    // A missing or replaced directory has no scoped candidates.
+    return []
+  }
 }
 
 /** 读取当前设置的入口；由插件在每次补全请求时调用。 */
 export type SettingsReader = () => { enabled: boolean }
+
+/** Register the Host-only provider with the plugin fiber as its owner. */
+export function provideDraftExternalFileReferences(ctx: HostContextLike, readSettings: SettingsReader): void {
+  if (!ctx.provide) return
+  let active = true
+  ctx.effect?.(() => () => { active = false }, 'dsh-at-enhancement draft listing lifetime')
+  const service: DraftExternalFileReferences = {
+    async list(query, signal, workspace) {
+      if (!active || !readSettings().enabled || !isExternalQuery(query) || query.includes('\0')) return undefined
+      if (signal.aborted) return []
+      let results: DraftExternalFileReference[]
+      if (workspace === undefined) {
+        if (!isFullyQualified(expandSpecial(query))) return undefined
+        results = await listExternal(query, signal)
+      } else {
+        results = await listScopedExternal(query, signal, workspace)
+      }
+      if (!active || !readSettings().enabled) return undefined
+      return signal.aborted ? [] : results
+    },
+  }
+  ctx.provide('draftExternalFileReferences', service)
+}
 
 /** 包装结果：`restore()` 还原原始行为。 */
 export interface FileReferencesWrapper {
