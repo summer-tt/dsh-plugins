@@ -2,6 +2,7 @@
 //
 // 运行：node --test test/external-file-references.test.mjs
 // 覆盖：路径展开 / 外部查询判定 / 逐级目录枚举 / 包装透传与合并 / 开关 / 还原 / 挂载。
+import './environment.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
@@ -142,6 +143,22 @@ test('wrapFileReferences：非外部查询原样透传', async () => {
   } finally {
     wrapper.restore()
   }
+})
+
+test('wrapFileReferences：~ 逐级补全含空格的绝对路径，重复候选优先保留原生结果', async (t) => {
+  const dir = join(homedir(), 'project notes')
+  await fs.mkdir(dir)
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  await fs.writeFile(join(dir, 'file one.md'), '')
+  await fs.writeFile(join(dir, 'file two.md'), '')
+  const native = { path: join(dir, 'file two.md'), kind: 'file', label: 'native' }
+  const base = { list: async (_, query) => query === '~' ? [] : [native] }
+  const wrapper = wrapFileReferences(base, () => ({ enabled: true }))
+  t.after(() => wrapper.restore())
+  assert.deepEqual(await base.list(null, '~', SIGNAL), [{ path: dir, kind: 'directory' }])
+  assert.deepEqual(await base.list(null, '~/project notes/fi', SIGNAL), [
+    native, { path: join(dir, 'file one.md'), kind: 'file' },
+  ])
 })
 
 test('wrapFileReferences：外部查询合并原生与外部绝对路径', async () => {
