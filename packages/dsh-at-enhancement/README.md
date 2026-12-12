@@ -1,5 +1,7 @@
 # dsh-at-enhancement
 
+> Git 版 `1.0.1+1.0` 会按草稿目标工作区补全外部文件路径。该版本随 Git 仓库提供已编译的插件，可在禁用安装脚本时使用。
+
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
 **简体中文** | [English](README.en.md)

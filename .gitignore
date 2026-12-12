@@ -6,3 +6,5 @@ node_modules/
 
 # 构建产物由 CI/local build 生成，不提交
 packages/*/lib/
+# Git 安装禁用脚本时，At Enhancement 需要随包提供运行文件。
+!packages/dsh-at-enhancement/lib/
