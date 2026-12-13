@@ -273,18 +273,52 @@ async function scopedTree(t) {
   return { parent, workspace: { root: join(parent, 'sub'), excludedDirectories: ['.git', 'node_modules'] } }
 }
 
-test('apply registers the draft service without an Agent or the session fileReferences service', async (t) => {
-  const { parent } = await scopedTree(t)
-  let service
+function mountHost(dir) {
+  let service, update
   apply({
-    get(name) { return name === 'profileContext' ? { dir: parent } : undefined },
-    webServer: { register() { return () => {} } },
+    get(name) { return name === 'profileContext' ? { dir } : undefined },
+    webServer: { register({ path, handler }) {
+      if (path.endsWith('/config')) update = handler
+      return () => {}
+    } },
     provide(name, value) {
       assert.equal(name, 'draftExternalFileReferences')
       service = value
     },
   })
-  assert.deepEqual(await service.list(`${parent}/a`, SIGNAL), [{ path: join(parent, 'a.md'), kind: 'file' }])
+  return {
+    service,
+    setEnabled(enabled) {
+      const request = Object.assign([JSON.stringify({ enabled })], { method: 'POST' })
+      return new Promise(resolve => update(request, {
+        writeHead(status) { this.status = status },
+        end(body) { resolve({ status: this.status, ...JSON.parse(body) }) },
+      }))
+    },
+  }
+}
+
+test('draft-only Hosts keep separate profiles when a second Host mounts before the first saves', async (t) => {
+  const { parent, workspace } = await scopedTree(t)
+  const first = mountHost(parent)
+  const second = mountHost(workspace.root)
+  const rows = [{ path: join(parent, 'a.md'), kind: 'file' }]
+  const query = `${parent}/a.`
+  assert.deepEqual(await first.service.list(query, SIGNAL), rows)
+  assert.equal((await first.setEnabled(false)).status, 200)
+  assert.equal((await second.setEnabled(true)).status, 200)
+  assert.equal(await mountHost(parent).service.list(query, SIGNAL), undefined)
+  assert.deepEqual(await mountHost(workspace.root).service.list(query, SIGNAL), rows)
+})
+
+test('failed config writes leave the live draft provider disabled', async (t) => {
+  const { parent } = await scopedTree(t)
+  const host = mountHost(parent)
+  const { statePath } = await host.setEnabled(false)
+  await fs.rename(dirname(statePath), join(parent, 'previous'))
+  await fs.writeFile(dirname(statePath), 'not a directory')
+  assert.equal((await host.setEnabled(true)).status, 500)
+  assert.equal(await host.service.list(`${parent}/a`, SIGNAL), undefined)
 })
 
 test('draft service consults the live switch and rejects retained calls after disposal', async (t) => {

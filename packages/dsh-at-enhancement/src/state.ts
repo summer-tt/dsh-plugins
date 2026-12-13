@@ -58,17 +58,6 @@ export const PROFILE_DIR = join(DSH_HOME, 'profiles', PROFILE_NAME)
 /** 状态放在当前 profile 目录内；显式覆盖只用于隔离测试。 */
 const STATE_DIR_OVERRIDE = process.env.DSH_AT_ENHANCEMENT_STATE_DIR?.trim()
 const initialDir = STATE_DIR_OVERRIDE ? resolve(STATE_DIR_OVERRIDE) : join(PROFILE_DIR, STATE_SUBDIR)
-export let STATE_DIR = initialDir
-export let STATE_PATH = join(initialDir, 'state.json')
-
-/**
- * 使用 DSH 提供的 profileContext.dir 作为权威目录。
- * 这样 Windows / macOS 以及自定义 DSH_HOME 下都不依赖猜测 argv 或 home 布局。
- */
-export function configureStateDir(profileDir: string): void {
-  STATE_DIR = resolve(profileDir, STATE_SUBDIR)
-  STATE_PATH = join(STATE_DIR, 'state.json')
-}
 
 export function nowIso(): string {
   return new Date().toISOString()
@@ -103,14 +92,12 @@ export function normalizeConfig(input: unknown, seed: StoredConfig = DEFAULT_CON
 export class ConfigStore {
   private state: PersistedState
 
-  constructor(seed?: Partial<StoredConfig>) {
-    const seeded = normalizeConfig(seed, DEFAULT_CONFIG)
-    this.state = this.load(seeded)
-  }
+  readonly statePath: string
 
-  /** 状态文件路径（读模块变量，configureStateDir 之后仍是最新值）。 */
-  get statePath(): string {
-    return STATE_PATH
+  constructor(seed?: Partial<StoredConfig>, profileDir?: string) {
+    const dir = profileDir ? resolve(profileDir, STATE_SUBDIR) : initialDir
+    this.statePath = join(dir, 'state.json')
+    this.state = this.load(normalizeConfig(seed, DEFAULT_CONFIG))
   }
 
   private load(seed: StoredConfig): PersistedState {
@@ -138,15 +125,11 @@ export class ConfigStore {
     return this.state.config
   }
 
-  save(): void {
-    this.state.updatedAt = nowIso()
-    atomicWrite(this.statePath, `${JSON.stringify(this.state, null, 2)}\n`)
-  }
-
-  /** 合并写入；返回收敛后的完整配置。 */
   updateConfig(patch: Partial<StoredConfig>): StoredConfig {
-    this.state.config = normalizeConfig({ ...this.state.config, ...patch }, this.state.config)
-    this.save()
-    return this.state.config
+    const config = normalizeConfig(patch, this.state.config)
+    const next = { ...this.state, config, updatedAt: nowIso() }
+    atomicWrite(this.statePath, `${JSON.stringify(next, null, 2)}\n`)
+    this.state = next
+    return config
   }
 }

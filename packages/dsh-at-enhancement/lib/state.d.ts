@@ -7,13 +7,6 @@ export declare const DEFAULT_CONFIG: StoredConfig;
 export declare const DSH_HOME: string;
 export declare const PROFILE_NAME: string;
 export declare const PROFILE_DIR: string;
-export declare let STATE_DIR: string;
-export declare let STATE_PATH: string;
-/**
- * 使用 DSH 提供的 profileContext.dir 作为权威目录。
- * 这样 Windows / macOS 以及自定义 DSH_HOME 下都不依赖猜测 argv 或 home 布局。
- */
-export declare function configureStateDir(profileDir: string): void;
 export declare function nowIso(): string;
 /** 原子写：先写同目录临时文件再 rename，避免半截文件。 */
 export declare function atomicWrite(path: string, content: string, mode?: number): void;
@@ -25,12 +18,9 @@ export declare function normalizeConfig(input: unknown, seed?: StoredConfig): St
  */
 export declare class ConfigStore {
     private state;
-    constructor(seed?: Partial<StoredConfig>);
-    /** 状态文件路径（读模块变量，configureStateDir 之后仍是最新值）。 */
-    get statePath(): string;
+    readonly statePath: string;
+    constructor(seed?: Partial<StoredConfig>, profileDir?: string);
     private load;
     get config(): StoredConfig;
-    save(): void;
-    /** 合并写入；返回收敛后的完整配置。 */
     updateConfig(patch: Partial<StoredConfig>): StoredConfig;
 }

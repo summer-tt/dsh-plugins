@@ -23,7 +23,7 @@
  */
 import { registerControl } from './control.js';
 import { mountExternalFileReferences, provideDraftExternalFileReferences } from './external-file-references.js';
-import { ConfigStore, configureStateDir } from './state.js';
+import { ConfigStore } from './state.js';
 export const name = 'dsh-at-enhancement';
 export const inject = ['webServer'];
 /**
@@ -37,10 +37,7 @@ export const inject = ['webServer'];
 export function apply(ctx, rawConfig) {
     // 先尝试用 DSH 给出的权威 profile 目录定位状态文件
     const profileContext = ctx.get('profileContext');
-    if (typeof profileContext?.dir === 'string' && profileContext.dir) {
-        configureStateDir(profileContext.dir);
-    }
-    const store = new ConfigStore(rawConfig);
+    const store = new ConfigStore(rawConfig, typeof profileContext?.dir === 'string' ? profileContext.dir : undefined);
     // 不改 DSH 自带 provider，只包它的 list；外部绝对路径逐级浏览由 listExternal 完成。
     const mount = mountExternalFileReferences(ctx, () => store.config);
     const disposeControl = registerControl(ctx, store, mount);
