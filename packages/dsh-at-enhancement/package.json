@@ -1,6 +1,6 @@
 {
   "name": "dsh-at-enhancement",
-  "version": "1.0.1+1.0",
+  "version": "1.0.1+1.1",
   "x-fork": {
     "upstream": "feng-yifan/dsh-plugins",
     "upstreamVersion": "1.0.1",
