@@ -134,6 +134,25 @@ test('listExternal：已 abort 的 signal 返回空数组', async () => {
   }
 })
 
+test('RC2 remoteList delegates to the wrapped prototype with its session, signal and receiver', async (t) => {
+  const agent = { sessionId: 'session' }
+  class Provider {
+    remoteList(...args) { return this.list(...args) }
+    async list(...args) {
+      assert.equal(this, provider)
+      assert.deepEqual(args, [agent, 'workspace', SIGNAL])
+      return [{ path: 'workspace', kind: 'directory' }]
+    }
+  }
+  const provider = new Provider()
+  const wrapper = wrapFileReferences(provider, () => ({ enabled: true }))
+  t.after(() => wrapper.restore())
+  assert.deepEqual(await provider.remoteList(agent, 'workspace', SIGNAL), [{ path: 'workspace', kind: 'directory' }])
+  wrapper.restore()
+  assert.equal(Object.hasOwn(provider, 'list'), false)
+  assert.equal(provider.list, Provider.prototype.list)
+})
+
 test('wrapFileReferences：非外部查询原样透传', async () => {
   const base = { list: async () => [{ path: 'ws.md', kind: 'file' }] }
   const wrapper = wrapFileReferences(base, () => ({ enabled: true }))

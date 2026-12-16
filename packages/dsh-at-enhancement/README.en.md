@@ -1,6 +1,6 @@
 # dsh-at-enhancement
 
-> The Git fork `1.0.1+1.1` scopes external file completion to the draft’s target workspace. It includes the compiled plugin for installations with lifecycle scripts disabled.
+> The Git fork `1.0.2+1.1` scopes external file completion to the draft’s target workspace. It includes the compiled plugin for installations with lifecycle scripts disabled.
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
