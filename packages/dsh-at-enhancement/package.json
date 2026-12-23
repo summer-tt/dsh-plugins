@@ -1,6 +1,6 @@
 {
   "name": "dsh-at-enhancement",
-  "version": "1.0.2+1.1",
+  "version": "1.0.2+2.0",
   "x-fork": {
     "upstream": "feng-yifan/dsh-plugins",
     "upstreamVersion": "1.0.2",
@@ -36,7 +36,7 @@
     "verify": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "prepare": "npm run build",
     "pretest": "npm run build",
-    "test": "node --test test/external-file-references.test.mjs"
+    "test": "node --test test/external-file-references.test.mjs test/pinyin-match.test.mjs"
   },
   "dsh": {
     "bundle": {
@@ -62,6 +62,9 @@
     "type": "git",
     "url": "https://github.com/feng-yifan/dsh-plugins",
     "directory": "packages/dsh-at-enhancement"
+  },
+  "dependencies": {
+    "pinyin-pro": "3.29.5"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",

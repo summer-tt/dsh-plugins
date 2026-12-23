@@ -29,6 +29,17 @@ async function makeTree() {
   return root
 }
 
+/** 按名称与类型建一棵扁平目录树，返回根目录。 */
+async function makeNamedTree(spec) {
+  const root = await fs.mkdtemp(join(tmpdir(), 'dsh-at-enh-pinyin-'))
+  for (const [name, kind] of Object.entries(spec)) {
+    const path = join(root, name)
+    if (kind === 'directory') await fs.mkdir(path)
+    else await fs.writeFile(path, '')
+  }
+  return root
+}
+
 test('expandSpecial：~ / ~/x / 绝对路径 / 空串', () => {
   assert.equal(expandSpecial('~'), homedir())
   assert.equal(expandSpecial('~/x'), join(homedir(), 'x'))
@@ -454,4 +465,163 @@ test('remote draft discards rows when a directory or candidate is replaced durin
   })
   assert.deepEqual(await service.list(`${nested}/`, SIGNAL, workspace), [])
   assert.equal(spy.mock.callCount(), 2)
+})
+
+test('listExternal：外部路径末段支持拼音全拼、末音节截断、首字母与 ü=v', async (t) => {
+  const root = await makeNamedTree({
+    '协调方案': 'directory',
+    '协调者.md': 'file',
+    '修改协调者.md': 'file',
+    '绿色旅行.md': 'file',
+    '其他.md': 'file',
+    '.协调隐藏.md': 'file',
+  })
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const names = async (query) => (await listExternal(`${root}/${query}`, SIGNAL))
+    .map((item) => item.path.slice(root.length + 1))
+
+  assert.deepEqual(await names('xietiao'), ['协调方案', '协调者.md', '修改协调者.md'])
+  assert.deepEqual(await names('xiet'), ['协调方案', '协调者.md', '修改协调者.md'])
+  assert.deepEqual(await names('xgxt'), ['修改协调者.md'])
+  assert.deepEqual(await names('xtz'), ['修改协调者.md', '协调者.md'])
+  assert.deepEqual(await names('xiediao'), [])
+  assert.deepEqual(await names('ietiao'), [])
+  assert.deepEqual(await names('LVSE'), ['绿色旅行.md'])
+  assert.deepEqual(await names('lvse'), ['绿色旅行.md'])
+  assert.deepEqual(await names('lüse'), [])
+  assert.deepEqual(await names('x'), [])
+})
+
+test('listExternal：按原文前缀>原文包含>全拼前缀>全拼包含>首字母排序', async (t) => {
+  const root = await makeNamedTree({
+    'fang.md': 'file',
+    'x-fang.md': 'file',
+    '方案.md': 'file',
+    '修改方案.md': 'file',
+    '飞爱南国.md': 'file',
+    'z-其他.md': 'file',
+  })
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const results = await listExternal(`${root}/fang`, SIGNAL)
+  assert.deepEqual(results.map((item) => item.path.slice(root.length + 1)), [
+    'fang.md',
+    'x-fang.md',
+    '方案.md',
+    '修改方案.md',
+    '飞爱南国.md',
+  ])
+  const limited = await listExternal(`${root}/fang`, SIGNAL, 2)
+  assert.deepEqual(limited.map((item) => item.path.slice(root.length + 1)), [
+    'fang.md',
+    'x-fang.md',
+  ])
+})
+
+test('listExternal：在截断前完成拼音评分，高优先匹配不会被前置名称挤掉', async (t) => {
+  const root = await makeNamedTree({
+    'a0.md': 'file',
+    'a1.md': 'file',
+    'a2.md': 'file',
+    'a-xietiao.md': 'file',
+    'xietiao.md': 'file',
+    '协调方案.md': 'file',
+    '修改协调者.md': 'file',
+  })
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const names = async (query, maxResults) => (await listExternal(`${root}/${query}`, SIGNAL, maxResults))
+    .map((item) => item.path.slice(root.length + 1))
+
+  assert.deepEqual(await names('xietiao', 1), ['xietiao.md'])
+  assert.deepEqual(await names('xietiao', 2), ['xietiao.md', 'a-xietiao.md'])
+  assert.deepEqual(await names('xietiao', 4), [
+    'xietiao.md',
+    'a-xietiao.md',
+    '协调方案.md',
+    '修改协调者.md',
+  ])
+  assert.deepEqual(await names('xgxt', 1), ['修改协调者.md'])
+})
+
+test('listExternal：~ 与 ~/ 路径末段支持拼音匹配', async (t) => {
+  const dir = join(homedir(), '协调方案')
+  await fs.mkdir(dir)
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  await fs.writeFile(join(dir, '修改协调者.md'), '')
+
+  assert.deepEqual(await listExternal('~/xietiao', SIGNAL), [{ path: dir, kind: 'directory' }])
+  assert.deepEqual(await listExternal('~/协调方案/xietiao', SIGNAL), [
+    { path: join(dir, '修改协调者.md'), kind: 'file' },
+  ])
+  assert.deepEqual(await listExternal('~/xiediao', SIGNAL), [])
+})
+
+test('wrapFileReferences：外部查询通过拼音匹配返回末段候选', async (t) => {
+  const root = await makeNamedTree({ '协调方案.md': 'file' })
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const base = { list: async () => [] }
+  const wrapper = wrapFileReferences(base, () => ({ enabled: true }))
+  t.after(() => wrapper.restore())
+  assert.deepEqual(await base.list(null, `${root}/xietiao`, SIGNAL), [
+    { path: join(root, '协调方案.md'), kind: 'file' },
+  ])
+})
+
+test('wrapFileReferences：并发查询不同目录时结果互不干扰', async (t) => {
+  const a = await makeNamedTree({ '协调方案.md': 'file' })
+  const b = await makeNamedTree({ '修改协调者.md': 'file' })
+  t.after(() => Promise.all([
+    fs.rm(a, { recursive: true, force: true }),
+    fs.rm(b, { recursive: true, force: true }),
+  ]))
+  const base = { list: async () => [] }
+  const wrapper = wrapFileReferences(base, () => ({ enabled: true }))
+  t.after(() => wrapper.restore())
+
+  const [first, second, third] = await Promise.all([
+    base.list(null, `${a}/xietiao`, SIGNAL),
+    base.list(null, `${b}/xietiao`, SIGNAL),
+    base.list(null, `${a}/xietiao`, SIGNAL),
+  ])
+  assert.deepEqual(first, [{ path: join(a, '协调方案.md'), kind: 'file' }])
+  assert.deepEqual(second, [{ path: join(b, '修改协调者.md'), kind: 'file' }])
+  assert.deepEqual(third, [{ path: join(a, '协调方案.md'), kind: 'file' }])
+})
+
+test('draft service：受限草稿的外部末段与祖先目录支持拼音匹配', async (t) => {
+  const parent = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'dsh-at-enh-pinyin-scoped-')))
+  t.after(() => fs.rm(parent, { recursive: true, force: true }))
+  const root = join(parent, '协调项目')
+  await fs.mkdir(root)
+  await fs.mkdir(join(root, '协调目录'))
+  await fs.mkdir(join(root, '忽略协调'))
+  await fs.mkdir(join(root, 'node_modules'))
+  await fs.writeFile(join(root, '修改协调者.md'), '')
+  await fs.writeFile(join(root, '其他.md'), '')
+  await fs.writeFile(join(root, '.隐藏协调.md'), '')
+  const workspace = { root, excludedDirectories: ['.git', 'node_modules', '忽略协调'] }
+  const { service } = mountDraftService()
+  const list = (query) => service.list(query, SIGNAL, workspace)
+
+  assert.deepEqual(await list(`${root}/xietiao`), [
+    { path: join(root, '协调目录'), kind: 'directory' },
+    { path: join(root, '修改协调者.md'), kind: 'file' },
+  ])
+  assert.deepEqual(await list(`${root}/xiet`), [
+    { path: join(root, '协调目录'), kind: 'directory' },
+    { path: join(root, '修改协调者.md'), kind: 'file' },
+  ])
+  assert.deepEqual(await list(`${root}/xgxt`), [
+    { path: join(root, '修改协调者.md'), kind: 'file' },
+  ])
+  assert.deepEqual(await list(`${root}/hulve`), [])
+  assert.deepEqual(await list(`${root}/ietiao`), [])
+  assert.deepEqual(await list(`${root}/xiediao`), [])
+
+  assert.deepEqual(await list(`${parent}/xiet`), [
+    { path: root, kind: 'directory', browseOnly: true },
+  ])
+  assert.deepEqual(await list(`${parent}/协调`), [
+    { path: root, kind: 'directory', browseOnly: true },
+  ])
+  assert.deepEqual(await list(`${parent}/xiediao`), [])
 })

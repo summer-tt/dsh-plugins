@@ -43,6 +43,10 @@ importers:
         version: 6.0.3
 
   packages/dsh-at-enhancement:
+    dependencies:
+      pinyin-pro:
+        specifier: 3.29.5
+        version: 3.29.5
     devDependencies:
       '@types/node':
         specifier: ^22.20.1
@@ -382,6 +386,9 @@ packages:
     resolution: {integrity: sha512-C4ePuKXvH+Xd4NpZ4iQyTCEAQDMdVrhH1ntJ4v3pLaIKNuODtM88XyvEcwVceqK54mBzMYlGjkiUHlvtqCdgYg==}
     engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
 
+  pinyin-pro@3.29.5:
+    resolution: {integrity: sha512-Fk5YoRmtdHqJWqAuzYVG/NzvzeCbaG+ZEwbY6Nbps3QAIrvQQEtcm49frcyCM8i2b5najnzPDtYqrHRYTTiuwQ==}
+
   react-dom@18.2.0:
     resolution: {integrity: sha512-6IMTriUmvsjHUjNtEDudZfuDQUoWXVxKHhlEGSk81n4YFS+r/Kl99wXiwlVXtPBtJenozv2P+hxDsw9eA7Xo6g==}
     peerDependencies:
@@ -612,6 +619,8 @@ snapshots:
     dependencies:
       growly: 1.3.0
       is-wsl: 3.1.1
+
+  pinyin-pro@3.29.5: {}
 
   react-dom@18.2.0(react@18.2.0):
     dependencies:

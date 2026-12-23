@@ -21,6 +21,7 @@ import { constants, promises as fs } from 'node:fs'
 import type { Dirent, Stats } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { PinyinMatcher, pinyinTerm } from './pinyin-match.js'
 import type {
   DraftExternalFileReference,
   DraftExternalFileReferences,
@@ -56,27 +57,88 @@ export function isExternalQuery(query: string): boolean {
   return query === '~' || query.startsWith('~/') || query.startsWith('/')
 }
 
-/** 候选内部形态：额外带 name 用于排序，对外只暴露 path/kind。 */
+/** 候选内部形态：额外带 name 与匹配等级用于排序，对外只暴露 path/kind。 */
 interface ScoredCandidate extends FileReferenceCandidateLike {
   name: string
+  rank: number
+}
+
+const RANK_LITERAL_PREFIX = 0
+const RANK_LITERAL_CONTAINS = 1
+const RANK_PINYIN_PREFIX = 2
+const RANK_PINYIN_CONTAINS = 3
+const RANK_PINYIN_INITIALS = 4
+const RANK_LIST = 5
+
+interface FragmentMatcher {
+  readonly fragment: string
+  readonly loweredFragment: string
+  readonly pinyin: string | undefined
+  readonly acceptsHidden: boolean
+}
+
+function createFragmentMatcher(fragment: string): FragmentMatcher {
+  return {
+    fragment,
+    loweredFragment: fragment.toLowerCase(),
+    pinyin: pinyinTerm(fragment),
+    acceptsHidden: fragment.startsWith('.'),
+  }
+}
+
+/** Per-directory bounded pinyin cache; callers keep their matcher across awaits. */
+interface DirectoryPinyinCache {
+  forDirectory(dir: string): PinyinMatcher
+  clear(): void
+}
+
+function createDirectoryPinyinCache(): DirectoryPinyinCache {
+  let active: { readonly dir: string; readonly matcher: PinyinMatcher } | undefined
+  return {
+    forDirectory(dir) {
+      if (active?.dir !== dir) active = { dir, matcher: new PinyinMatcher() }
+      return active.matcher
+    },
+    clear() {
+      active?.matcher.clear()
+      active = undefined
+    },
+  }
 }
 
 /**
- * 把 fragment 命中强度换算成排序优先级：
- * 0 = 以 fragment 开头，1 = 包含 fragment，2 = 仅名称排序（fragment 为空或都不命中）。
+ * 给目录项名称评分，返回排序等级或 undefined（不匹配）。
+ *
+ * 等级顺序：原文前缀 > 原文包含 > 全拼前缀 > 全拼包含 > 首字母。空 fragment
+ * 时所有可见项同档并按名称排序，与原行为一致。隐藏项只在 fragment 以 `.` 开头
+ * 时参与，与原规则一致。
  */
-function rankOf(name: string, fragment: string): number {
-  if (fragment === '') return 2
+function rankName(
+  name: string,
+  matcher: FragmentMatcher,
+  pinyinMatcher: PinyinMatcher,
+): number | undefined {
+  if (name.startsWith('.') && !matcher.acceptsHidden) return undefined
+  if (matcher.fragment === '') return RANK_LIST
   const loweredName = name.toLowerCase()
-  const loweredFragment = fragment.toLowerCase()
-  if (loweredName.startsWith(loweredFragment)) return 0
-  if (loweredName.includes(loweredFragment)) return 1
-  return 2
+  if (loweredName.startsWith(matcher.loweredFragment)) return RANK_LITERAL_PREFIX
+  if (loweredName.includes(matcher.loweredFragment)) return RANK_LITERAL_CONTAINS
+  if (matcher.pinyin === undefined) return undefined
+  const hit = pinyinMatcher.matchTerm(name, matcher.pinyin)
+  if (hit === undefined) return undefined
+  if (hit.kind === 'initials') return RANK_PINYIN_INITIALS
+  return hit.prefix ? RANK_PINYIN_PREFIX : RANK_PINYIN_CONTAINS
 }
 
-function matchesFragment(name: string, fragment: string): boolean {
-  return (!name.startsWith('.') || fragment.startsWith('.')) &&
-    name.toLowerCase().includes(fragment.toLowerCase())
+/** 祖先目录推导（browse-only）沿用原有字面包含匹配，并追加末段拼音匹配。 */
+function matchesBrowseChild(
+  child: string,
+  matcher: FragmentMatcher,
+  pinyinMatcher: PinyinMatcher,
+): boolean {
+  if (child.toLowerCase().includes(matcher.loweredFragment)) return true
+  if (matcher.pinyin === undefined) return false
+  return pinyinMatcher.matchTerm(child, matcher.pinyin) !== undefined
 }
 
 function splitQuery(expanded: string, home: string): { dir: string; fragment: string } {
@@ -84,14 +146,67 @@ function splitQuery(expanded: string, home: string): { dir: string; fragment: st
   return { dir: dirname(expanded), fragment: basename(expanded) }
 }
 
-function sortCandidates(scored: ScoredCandidate[], fragment: string): void {
+function sortCandidates(scored: ScoredCandidate[]): void {
   scored.sort((a, b) => {
-    const rankDiff = rankOf(a.name, fragment) - rankOf(b.name, fragment)
-    if (rankDiff !== 0) return rankDiff
+    if (a.rank !== b.rank) return a.rank - b.rank
     if (a.name < b.name) return -1
     if (a.name > b.name) return 1
     return 0
   })
+}
+
+async function listExternalWithMatcher(
+  query: string,
+  signal: AbortSignal,
+  pinyinCache: DirectoryPinyinCache,
+  maxResults = DEFAULT_MAX_RESULTS,
+): Promise<FileReferenceCandidateLike[]> {
+  if (signal.aborted) return []
+  signal.throwIfAborted()
+  if (query === '') return []
+
+  const home = homedir()
+  const { dir, fragment } = splitQuery(expandSpecial(query, home), home)
+  const matcher = createFragmentMatcher(fragment)
+  const pinyinMatcher = pinyinCache.forDirectory(dir)
+
+  let entries: Dirent[]
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true })
+  } catch {
+    // 目录不存在 / 无权限：静默返回空，不打断补全
+    return []
+  }
+
+  const scored: ScoredCandidate[] = []
+
+  for (const dirent of entries) {
+    if (signal.aborted) return []
+    const name = dirent.name
+    const rank = rankName(name, matcher, pinyinMatcher)
+    if (rank === undefined) continue
+
+    let kind: FileReferenceCandidateLike['kind'] | null = null
+    if (dirent.isDirectory()) {
+      kind = 'directory'
+    } else if (dirent.isFile()) {
+      kind = 'file'
+    } else if (dirent.isSymbolicLink()) {
+      try {
+        const stat = await fs.stat(join(dir, name))
+        kind = stat.isDirectory() ? 'directory' : 'file'
+      } catch {
+        // 断链 / 无权限：跳过
+        kind = null
+      }
+    }
+    if (kind === null) continue
+
+    scored.push({ path: join(dir, name), kind, name, rank })
+  }
+
+  sortCandidates(scored)
+  return scored.slice(0, maxResults).map(({ path, kind }) => ({ path, kind }))
 }
 
 /**
@@ -111,49 +226,7 @@ export async function listExternal(
   signal: AbortSignal,
   maxResults = DEFAULT_MAX_RESULTS,
 ): Promise<FileReferenceCandidateLike[]> {
-  if (signal.aborted) return []
-  signal.throwIfAborted()
-  if (query === '') return []
-
-  const home = homedir()
-  const { dir, fragment } = splitQuery(expandSpecial(query, home), home)
-
-  let entries: Dirent[]
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true })
-  } catch {
-    // 目录不存在 / 无权限：静默返回空，不打断补全
-    return []
-  }
-
-  const scored: ScoredCandidate[] = []
-
-  for (const dirent of entries) {
-    if (signal.aborted) return []
-    const name = dirent.name
-    if (!matchesFragment(name, fragment)) continue
-
-    let kind: FileReferenceCandidateLike['kind'] | null = null
-    if (dirent.isDirectory()) {
-      kind = 'directory'
-    } else if (dirent.isFile()) {
-      kind = 'file'
-    } else if (dirent.isSymbolicLink()) {
-      try {
-        const stat = await fs.stat(join(dir, name))
-        kind = stat.isDirectory() ? 'directory' : 'file'
-      } catch {
-        // 断链 / 无权限：跳过
-        kind = null
-      }
-    }
-    if (kind === null) continue
-
-    scored.push({ path: join(dir, name), kind, name })
-  }
-
-  sortCandidates(scored, fragment)
-  return scored.slice(0, maxResults).map(({ path, kind }) => ({ path, kind }))
+  return listExternalWithMatcher(query, signal, createDirectoryPinyinCache(), maxResults)
 }
 
 function isWithin(root: string, path: string): boolean {
@@ -184,20 +257,22 @@ function sameDirectory(a: Stats | undefined, b: Stats): boolean {
 async function readScopedRows(
   accessDir: string,
   dir: string,
-  fragment: string,
+  matcher: FragmentMatcher,
   excluded: ReadonlySet<string>,
   signal: AbortSignal,
+  pinyinMatcher: PinyinMatcher,
 ): Promise<DraftExternalFileReference[]> {
   const entries = await fs.readdir(accessDir, { withFileTypes: true })
   const scored: ScoredCandidate[] = []
   for (const entry of entries) {
     if (signal.aborted) return []
     const kind = kindOf(entry)
-    if (kind && (kind !== 'directory' || !excluded.has(entry.name)) && matchesFragment(entry.name, fragment)) {
-      scored.push({ path: join(dir, entry.name), kind, name: entry.name })
-    }
+    if (!kind || (kind === 'directory' && excluded.has(entry.name))) continue
+    const rank = rankName(entry.name, matcher, pinyinMatcher)
+    if (rank === undefined) continue
+    scored.push({ path: join(dir, entry.name), kind, name: entry.name, rank })
   }
-  sortCandidates(scored, fragment)
+  sortCandidates(scored)
 
   const result: DraftExternalFileReference[] = []
   for (const { path, kind, name } of scored) {
@@ -212,6 +287,7 @@ async function listScopedExternal(
   query: string,
   signal: AbortSignal,
   { root, excludedDirectories }: DraftExternalWorkspace,
+  pinyinCache: DirectoryPinyinCache,
 ): Promise<DraftExternalFileReference[]> {
   if (!isFullyQualified(root) || resolve(root) !== root || root.includes('\0')) return []
   const home = homedir()
@@ -223,10 +299,12 @@ async function listScopedExternal(
 
   const { dir: rawDir, fragment } = splitQuery(expanded, home)
   const dir = resolve(rawDir)
+  const matcher = createFragmentMatcher(fragment)
+  const pinyinMatcher = pinyinCache.forDirectory(dir)
   if (!isWithin(root, dir)) {
     if (!isWithin(dir, root)) return []
     const child = relative(dir, root).split(sep)[0]
-    return child.toLowerCase().includes(fragment.toLowerCase())
+    return matchesBrowseChild(child, matcher, pinyinMatcher)
       ? [{ path: join(dir, child), kind: 'directory', browseOnly: true }]
       : []
   }
@@ -249,7 +327,7 @@ async function listScopedExternal(
       const accessDir = handle ? `/proc/self/fd/${handle.fd}` : dir
       if (handle && (!sameDirectory(await handle.stat(), dirBefore) || await fs.realpath(accessDir) !== dir)) return []
       if (signal.aborted) return []
-      rows = await readScopedRows(accessDir, dir, fragment, excluded, signal)
+      rows = await readScopedRows(accessDir, dir, matcher, excluded, signal, pinyinMatcher)
     } finally {
       await handle?.close()
     }
@@ -268,8 +346,12 @@ export type SettingsReader = () => { enabled: boolean }
 /** Register the Host-only provider with the plugin fiber as its owner. */
 export function provideDraftExternalFileReferences(ctx: HostContextLike, readSettings: SettingsReader): void {
   if (!ctx.provide) return
+  const pinyinCache = createDirectoryPinyinCache()
   let active = true
-  ctx.effect?.(() => () => { active = false }, 'dsh-at-enhancement draft listing lifetime')
+  ctx.effect?.(() => () => {
+    active = false
+    pinyinCache.clear()
+  }, 'dsh-at-enhancement draft listing lifetime')
   const service: DraftExternalFileReferences = {
     async list(query, signal, workspace) {
       if (!active || !readSettings().enabled || !isExternalQuery(query) || query.includes('\0')) return undefined
@@ -277,9 +359,9 @@ export function provideDraftExternalFileReferences(ctx: HostContextLike, readSet
       let results: DraftExternalFileReference[]
       if (workspace === undefined) {
         if (!isFullyQualified(expandSpecial(query))) return undefined
-        results = await listExternal(query, signal)
+        results = await listExternalWithMatcher(query, signal, pinyinCache)
       } else {
-        results = await listScopedExternal(query, signal, workspace)
+        results = await listScopedExternal(query, signal, workspace, pinyinCache)
       }
       if (!active || !readSettings().enabled) return undefined
       return signal.aborted ? [] : results
@@ -315,6 +397,7 @@ export function wrapFileReferences(
   const originalMethod = base.list
   const original = originalMethod.bind(base)
   const hadOwnList = Object.prototype.hasOwnProperty.call(base, 'list')
+  const pinyinCache = createDirectoryPinyinCache()
 
   const wrapped = async (
     agent: unknown,
@@ -333,7 +416,7 @@ export function wrapFileReferences(
       )
     }
 
-    const external = await listExternal(query, signal)
+    const external = await listExternalWithMatcher(query, signal, pinyinCache)
     const merged: FileReferenceCandidateLike[] = []
     const seen = new Set<string>()
     for (const candidate of [...baseResults, ...external]) {
@@ -365,6 +448,7 @@ export function wrapFileReferences(
       } catch {
         /* ignore */
       }
+      pinyinCache.clear()
     },
   }
 }

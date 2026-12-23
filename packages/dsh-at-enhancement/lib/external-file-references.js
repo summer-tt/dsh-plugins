@@ -20,6 +20,7 @@
 import { constants, promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { PinyinMatcher, pinyinTerm } from './pinyin-match.js';
 /** 默认最多返回多少条外部候选（与设置页展示保持一致）。 */
 const DEFAULT_MAX_RESULTS = 20;
 /** 已包装实例的标记；用全局 Symbol 防同进程内多份包重复包装。 */
@@ -43,35 +44,77 @@ export function expandSpecial(input, home = homedir()) {
 export function isExternalQuery(query) {
     return query === '~' || query.startsWith('~/') || query.startsWith('/');
 }
-/**
- * 把 fragment 命中强度换算成排序优先级：
- * 0 = 以 fragment 开头，1 = 包含 fragment，2 = 仅名称排序（fragment 为空或都不命中）。
- */
-function rankOf(name, fragment) {
-    if (fragment === '')
-        return 2;
-    const loweredName = name.toLowerCase();
-    const loweredFragment = fragment.toLowerCase();
-    if (loweredName.startsWith(loweredFragment))
-        return 0;
-    if (loweredName.includes(loweredFragment))
-        return 1;
-    return 2;
+const RANK_LITERAL_PREFIX = 0;
+const RANK_LITERAL_CONTAINS = 1;
+const RANK_PINYIN_PREFIX = 2;
+const RANK_PINYIN_CONTAINS = 3;
+const RANK_PINYIN_INITIALS = 4;
+const RANK_LIST = 5;
+function createFragmentMatcher(fragment) {
+    return {
+        fragment,
+        loweredFragment: fragment.toLowerCase(),
+        pinyin: pinyinTerm(fragment),
+        acceptsHidden: fragment.startsWith('.'),
+    };
 }
-function matchesFragment(name, fragment) {
-    return (!name.startsWith('.') || fragment.startsWith('.')) &&
-        name.toLowerCase().includes(fragment.toLowerCase());
+function createDirectoryPinyinCache() {
+    let active;
+    return {
+        forDirectory(dir) {
+            if (active?.dir !== dir)
+                active = { dir, matcher: new PinyinMatcher() };
+            return active.matcher;
+        },
+        clear() {
+            active?.matcher.clear();
+            active = undefined;
+        },
+    };
+}
+/**
+ * 给目录项名称评分，返回排序等级或 undefined（不匹配）。
+ *
+ * 等级顺序：原文前缀 > 原文包含 > 全拼前缀 > 全拼包含 > 首字母。空 fragment
+ * 时所有可见项同档并按名称排序，与原行为一致。隐藏项只在 fragment 以 `.` 开头
+ * 时参与，与原规则一致。
+ */
+function rankName(name, matcher, pinyinMatcher) {
+    if (name.startsWith('.') && !matcher.acceptsHidden)
+        return undefined;
+    if (matcher.fragment === '')
+        return RANK_LIST;
+    const loweredName = name.toLowerCase();
+    if (loweredName.startsWith(matcher.loweredFragment))
+        return RANK_LITERAL_PREFIX;
+    if (loweredName.includes(matcher.loweredFragment))
+        return RANK_LITERAL_CONTAINS;
+    if (matcher.pinyin === undefined)
+        return undefined;
+    const hit = pinyinMatcher.matchTerm(name, matcher.pinyin);
+    if (hit === undefined)
+        return undefined;
+    if (hit.kind === 'initials')
+        return RANK_PINYIN_INITIALS;
+    return hit.prefix ? RANK_PINYIN_PREFIX : RANK_PINYIN_CONTAINS;
+}
+/** 祖先目录推导（browse-only）沿用原有字面包含匹配，并追加末段拼音匹配。 */
+function matchesBrowseChild(child, matcher, pinyinMatcher) {
+    if (child.toLowerCase().includes(matcher.loweredFragment))
+        return true;
+    if (matcher.pinyin === undefined)
+        return false;
+    return pinyinMatcher.matchTerm(child, matcher.pinyin) !== undefined;
 }
 function splitQuery(expanded, home) {
     if (expanded === home || expanded.endsWith('/'))
         return { dir: expanded, fragment: '' };
     return { dir: dirname(expanded), fragment: basename(expanded) };
 }
-function sortCandidates(scored, fragment) {
+function sortCandidates(scored) {
     scored.sort((a, b) => {
-        const rankDiff = rankOf(a.name, fragment) - rankOf(b.name, fragment);
-        if (rankDiff !== 0)
-            return rankDiff;
+        if (a.rank !== b.rank)
+            return a.rank - b.rank;
         if (a.name < b.name)
             return -1;
         if (a.name > b.name)
@@ -79,19 +122,7 @@ function sortCandidates(scored, fragment) {
         return 0;
     });
 }
-/**
- * 逐级列出工作区外某个目录下的文件/目录候选。
- *
- * 语义：
- * - `''` → `[]`；
- * - `~` 或展开后正好是家目录且无 fragment → 列出家目录子项；
- * - 展开后以 `/` 结尾（含 `@/`、`@~/`）→ 目录 = 展开值，fragment = `''`；
- * - 否则目录 = `dirname(展开值)`，fragment = `basename(展开值)`。
- *
- * 隐藏项只有在 fragment 也以 `.` 开头时才列出；目录不存在 / 无权限返回 `[]`。
- * 符号链接用 `stat` 判定类型（目录算 directory，但不递归）。
- */
-export async function listExternal(query, signal, maxResults = DEFAULT_MAX_RESULTS) {
+async function listExternalWithMatcher(query, signal, pinyinCache, maxResults = DEFAULT_MAX_RESULTS) {
     if (signal.aborted)
         return [];
     signal.throwIfAborted();
@@ -99,6 +130,8 @@ export async function listExternal(query, signal, maxResults = DEFAULT_MAX_RESUL
         return [];
     const home = homedir();
     const { dir, fragment } = splitQuery(expandSpecial(query, home), home);
+    const matcher = createFragmentMatcher(fragment);
+    const pinyinMatcher = pinyinCache.forDirectory(dir);
     let entries;
     try {
         entries = await fs.readdir(dir, { withFileTypes: true });
@@ -112,7 +145,8 @@ export async function listExternal(query, signal, maxResults = DEFAULT_MAX_RESUL
         if (signal.aborted)
             return [];
         const name = dirent.name;
-        if (!matchesFragment(name, fragment))
+        const rank = rankName(name, matcher, pinyinMatcher);
+        if (rank === undefined)
             continue;
         let kind = null;
         if (dirent.isDirectory()) {
@@ -133,10 +167,25 @@ export async function listExternal(query, signal, maxResults = DEFAULT_MAX_RESUL
         }
         if (kind === null)
             continue;
-        scored.push({ path: join(dir, name), kind, name });
+        scored.push({ path: join(dir, name), kind, name, rank });
     }
-    sortCandidates(scored, fragment);
+    sortCandidates(scored);
     return scored.slice(0, maxResults).map(({ path, kind }) => ({ path, kind }));
+}
+/**
+ * 逐级列出工作区外某个目录下的文件/目录候选。
+ *
+ * 语义：
+ * - `''` → `[]`；
+ * - `~` 或展开后正好是家目录且无 fragment → 列出家目录子项；
+ * - 展开后以 `/` 结尾（含 `@/`、`@~/`）→ 目录 = 展开值，fragment = `''`；
+ * - 否则目录 = `dirname(展开值)`，fragment = `basename(展开值)`。
+ *
+ * 隐藏项只有在 fragment 也以 `.` 开头时才列出；目录不存在 / 无权限返回 `[]`。
+ * 符号链接用 `stat` 判定类型（目录算 directory，但不递归）。
+ */
+export async function listExternal(query, signal, maxResults = DEFAULT_MAX_RESULTS) {
+    return listExternalWithMatcher(query, signal, createDirectoryPinyinCache(), maxResults);
 }
 function isWithin(root, path) {
     const delta = relative(root, path);
@@ -161,18 +210,21 @@ async function canonicalDirectory(path) {
 function sameDirectory(a, b) {
     return a?.dev === b.dev && a.ino === b.ino;
 }
-async function readScopedRows(accessDir, dir, fragment, excluded, signal) {
+async function readScopedRows(accessDir, dir, matcher, excluded, signal, pinyinMatcher) {
     const entries = await fs.readdir(accessDir, { withFileTypes: true });
     const scored = [];
     for (const entry of entries) {
         if (signal.aborted)
             return [];
         const kind = kindOf(entry);
-        if (kind && (kind !== 'directory' || !excluded.has(entry.name)) && matchesFragment(entry.name, fragment)) {
-            scored.push({ path: join(dir, entry.name), kind, name: entry.name });
-        }
+        if (!kind || (kind === 'directory' && excluded.has(entry.name)))
+            continue;
+        const rank = rankName(entry.name, matcher, pinyinMatcher);
+        if (rank === undefined)
+            continue;
+        scored.push({ path: join(dir, entry.name), kind, name: entry.name, rank });
     }
-    sortCandidates(scored, fragment);
+    sortCandidates(scored);
     const result = [];
     for (const { path, kind, name } of scored) {
         if (signal.aborted || result.length === DEFAULT_MAX_RESULTS)
@@ -183,7 +235,7 @@ async function readScopedRows(accessDir, dir, fragment, excluded, signal) {
     }
     return result;
 }
-async function listScopedExternal(query, signal, { root, excludedDirectories }) {
+async function listScopedExternal(query, signal, { root, excludedDirectories }, pinyinCache) {
     if (!isFullyQualified(root) || resolve(root) !== root || root.includes('\0'))
         return [];
     const home = homedir();
@@ -195,11 +247,13 @@ async function listScopedExternal(query, signal, { root, excludedDirectories }) 
         return [];
     const { dir: rawDir, fragment } = splitQuery(expanded, home);
     const dir = resolve(rawDir);
+    const matcher = createFragmentMatcher(fragment);
+    const pinyinMatcher = pinyinCache.forDirectory(dir);
     if (!isWithin(root, dir)) {
         if (!isWithin(dir, root))
             return [];
         const child = relative(dir, root).split(sep)[0];
-        return child.toLowerCase().includes(fragment.toLowerCase())
+        return matchesBrowseChild(child, matcher, pinyinMatcher)
             ? [{ path: join(dir, child), kind: 'directory', browseOnly: true }]
             : [];
     }
@@ -225,7 +279,7 @@ async function listScopedExternal(query, signal, { root, excludedDirectories }) 
                 return [];
             if (signal.aborted)
                 return [];
-            rows = await readScopedRows(accessDir, dir, fragment, excluded, signal);
+            rows = await readScopedRows(accessDir, dir, matcher, excluded, signal, pinyinMatcher);
         }
         finally {
             await handle?.close();
@@ -244,8 +298,12 @@ async function listScopedExternal(query, signal, { root, excludedDirectories }) 
 export function provideDraftExternalFileReferences(ctx, readSettings) {
     if (!ctx.provide)
         return;
+    const pinyinCache = createDirectoryPinyinCache();
     let active = true;
-    ctx.effect?.(() => () => { active = false; }, 'dsh-at-enhancement draft listing lifetime');
+    ctx.effect?.(() => () => {
+        active = false;
+        pinyinCache.clear();
+    }, 'dsh-at-enhancement draft listing lifetime');
     const service = {
         async list(query, signal, workspace) {
             if (!active || !readSettings().enabled || !isExternalQuery(query) || query.includes('\0'))
@@ -256,10 +314,10 @@ export function provideDraftExternalFileReferences(ctx, readSettings) {
             if (workspace === undefined) {
                 if (!isFullyQualified(expandSpecial(query)))
                     return undefined;
-                results = await listExternal(query, signal);
+                results = await listExternalWithMatcher(query, signal, pinyinCache);
             }
             else {
-                results = await listScopedExternal(query, signal, workspace);
+                results = await listScopedExternal(query, signal, workspace, pinyinCache);
             }
             if (!active || !readSettings().enabled)
                 return undefined;
@@ -285,6 +343,7 @@ export function wrapFileReferences(base, readSettings, warn) {
     const originalMethod = base.list;
     const original = originalMethod.bind(base);
     const hadOwnList = Object.prototype.hasOwnProperty.call(base, 'list');
+    const pinyinCache = createDirectoryPinyinCache();
     const wrapped = async (agent, query, signal) => {
         if (!readSettings().enabled)
             return original(agent, query, signal);
@@ -297,7 +356,7 @@ export function wrapFileReferences(base, readSettings, warn) {
         catch (error) {
             warn?.(`host fileReferences.list failed for external query ${JSON.stringify(query)}: ${String(error)}`);
         }
-        const external = await listExternal(query, signal);
+        const external = await listExternalWithMatcher(query, signal, pinyinCache);
         const merged = [];
         const seen = new Set();
         for (const candidate of [...baseResults, ...external]) {
@@ -331,6 +390,7 @@ export function wrapFileReferences(base, readSettings, warn) {
             catch {
                 /* ignore */
             }
+            pinyinCache.clear();
         },
     };
 }
