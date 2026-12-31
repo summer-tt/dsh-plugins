@@ -43,8 +43,22 @@ export interface HostContextLike {
   get(name: string): unknown
   provide?(name: 'draftExternalFileReferences', service: DraftExternalFileReferences): () => void
   on?(event: string, listener: (...args: unknown[]) => void): unknown
+  bail?(event: string, payload: ReferenceSearchPolicyRequest): unknown
   effect?(callback: () => void | (() => void), label?: string): unknown
   inject?(deps: string[], callback: (scope: unknown) => void | (() => void)): unknown
+}
+
+/** `reference/search-policy` 事件请求：外部路径只传末段与按目录隔离的 owner。 */
+export interface ReferenceSearchPolicyRequest {
+  kind: 'external'
+  query: string
+  owner: object
+  limit: number
+}
+
+/** Finder 搜索策略处理器返回值；`score` 输出可选的增强分数。 */
+export interface ReferenceSearchPolicy {
+  score(name: string): number | undefined
 }
 
 /** 文件引用候选，与宿主 `fileReferences.list` 的返回项形状一致。 */

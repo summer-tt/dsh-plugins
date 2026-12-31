@@ -38,9 +38,10 @@ export interface FileReferencesWrapper {
  * @param base - 宿主 provider（`LocalFileReferenceService` 等）。
  * @param readSettings - 设置读取器；每次调用 `list` 时求值。
  * @param warn - 可选告警回调（同一消息由调用方去重）。
+ * @param ctx - 宿主上下文；提供 `bail` 时消费可选搜索策略事件。
  * @returns `restore()`；若该实例已被包装过则返回空实现（防双包）。
  */
-export declare function wrapFileReferences(base: FileReferenceServiceLike, readSettings: SettingsReader, warn?: (message: string) => void): FileReferencesWrapper;
+export declare function wrapFileReferences(base: FileReferenceServiceLike, readSettings: SettingsReader, warn?: (message: string) => void, ctx?: HostContextLike): FileReferencesWrapper;
 /** 挂载结果：读取 provider 状态。 */
 export interface ExternalFileReferencesMount {
     status(): {

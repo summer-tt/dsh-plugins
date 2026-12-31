@@ -1,6 +1,6 @@
 # dsh-at-enhancement
 
-> The Git fork `1.0.2+2.0` scopes external file completion to the draft’s target workspace and adds pinyin matching for the last path segment. It includes the compiled plugin for installations with lifecycle scripts disabled.
+> The Git fork `1.0.2+2.1` scopes external file completion to the draft’s target workspace and consumes the optional `reference/search-policy` search policy for last-segment enhancement (provided by the @ Finder plugin). It includes the compiled plugin for installations with lifecycle scripts disabled.
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
@@ -8,7 +8,7 @@
 
 An enhancement for DSH external `@` file references: the `@` completion in the Web GUI input can **browse and reference any absolute-path file / directory outside the workspace, level by level**. Selecting a candidate inserts its absolute path (quoted as `@"..."` when it contains spaces), and the model then reads it with the `read` tool by absolute path.
 
-DSH's built-in `@` completion only lists files inside the current session workspace and returns nothing for absolute-path queries; with this plugin enabled you can browse absolute paths outside the workspace level by level. The last path segment also supports pinyin matching for Chinese names.
+DSH's built-in `@` completion only lists files inside the current session workspace and returns nothing for absolute-path queries; with this plugin enabled you can browse absolute paths outside the workspace level by level. Literal filtering is case-insensitive substring matching; with @ Finder installed, Chinese names in the last path segment gain pinyin-enhanced matching through the `reference/search-policy` search policy.
 
 ## Install
 
@@ -25,10 +25,7 @@ Replace `<name>` with your profile (commonly `web`). Refresh the browser after i
    - `@/` → start from the filesystem root;
    - `@~/` → start from your home directory;
    - `@/home/user/Documents/` → keep drilling down.
-3. Keep typing a directory / file name to filter (literal text matches case-insensitively; the last segment also supports pinyin with at least two Latin letters, ignoring case, with `ü` typed as `v`):
-   - Full spelling matches from any syllable start and allows an unfinished last syllable, e.g. `xietiao` and `xiet` both match "修改协调者";
-   - Consecutive initials also match, e.g. `xt`, `xtz`, `xgxt`;
-   - Pinyin matches only the current path segment and never skips spaces, punctuation or path separators; after Tab enters a directory, the real directory name is filled in for matching the next level.
+3. Keep typing a directory / file name to filter: literal text matches case-insensitively, and literal prefix/contains hits always rank before enhanced hits. With the @ Finder plugin installed, Chinese names in the last path segment gain pinyin-enhanced matching through the `reference/search-policy` search policy (Finder owns the pinyin rules, ranking and query terms); without it, on an older Core that does not provide this event, or when the policy fails, the literal baseline applies. After Tab enters a directory, the real directory name is filled in for matching the next level.
 4. Selecting a candidate inserts its **absolute path**, e.g. `@/home/user/Documents/a.md`; paths with spaces become `@"..."`.
 5. The model reads it with the `read` tool by absolute path (reads are not sandbox-restricted).
 
@@ -59,4 +56,4 @@ The settings card shows the actual path. Each profile keeps its own copy.
 - If the host `fileReferences` service is missing or shaped differently, the plugin bypasses automatically (provider shows missing) and native completion is unaffected.
 - At most 20 candidates are returned per query.
 - Symbolic-link directories are shown as directories but are **not** expanded recursively.
-- Pinyin matching covers only consecutive Han characters in the last path segment; single Latin letters do not trigger pinyin matching, and matches never skip punctuation.
+- Enhanced search (including pinyin matching) comes from the optional `reference/search-policy` policy. Without @ Finder, on an older Core that does not provide this event, when the policy fails, or when this plugin is disabled, only the literal case-insensitive substring baseline remains. The policy never widens authorization: hidden entries, excluded directories, symlinks and out-of-root paths stay filtered.

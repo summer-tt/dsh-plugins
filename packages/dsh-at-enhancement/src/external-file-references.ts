@@ -9,6 +9,11 @@
  *   - 外部查询（`/…`、`~`、`~/…`）→ 先透传原 provider 结果（通常为空），再追加
  *     本地按目录逐级列出的候选；按 `path` 去重合并。
  *
+ * 路径末段的拼音等增强匹配不在本包内实现：每次外部查询调用一次可选同步 Cordis
+ * bail 事件 `reference/search-policy`，由外部搜索策略（@ Finder）按目录 owner 与
+ * 缓存容量评分。未注册策略、旧 Core 没有 `bail`、停用或策略出错时退回原文字面
+ * 匹配基线，不阻断补全，也不把查询内容写入诊断。
+ *
  * `read` 工具读绝对路径不受沙箱限制（`dsh-fs-sandbox` 只限制写/删/移），因此
  * 引用外部绝对路径后，模型可用 `read` 按路径读到内容。
  *
@@ -21,7 +26,6 @@ import { constants, promises as fs } from 'node:fs'
 import type { Dirent, Stats } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { PinyinMatcher, pinyinTerm } from './pinyin-match.js'
 import type {
   DraftExternalFileReference,
   DraftExternalFileReferences,
@@ -30,10 +34,18 @@ import type {
   FileReferenceServiceLike,
   HostContextLike,
   ProviderStatus,
+  ReferenceSearchPolicy,
+  ReferenceSearchPolicyRequest,
 } from './types.js'
 
 /** 默认最多返回多少条外部候选（与设置页展示保持一致）。 */
 const DEFAULT_MAX_RESULTS = 20
+
+/** 路径末段策略的缓存容量上限，随请求传给策略。 */
+const POLICY_LIMIT = 1024
+
+/** 可选同步搜索策略事件；未注册时 bail 返回 undefined。 */
+const POLICY_EVENT = 'reference/search-policy'
 
 /** 已包装实例的标记；用全局 Symbol 防同进程内多份包重复包装。 */
 const WRAPPED = Symbol.for('dsh-at-enhancement.external-refs')
@@ -57,23 +69,15 @@ export function isExternalQuery(query: string): boolean {
   return query === '~' || query.startsWith('~/') || query.startsWith('/')
 }
 
-/** 候选内部形态：额外带 name 与匹配等级用于排序，对外只暴露 path/kind。 */
-interface ScoredCandidate extends FileReferenceCandidateLike {
-  name: string
-  rank: number
-}
-
+/** 候选排序档位：原文前缀 > 原文包含 > 策略命中（分数降序）> 目录浏览。 */
 const RANK_LITERAL_PREFIX = 0
 const RANK_LITERAL_CONTAINS = 1
-const RANK_PINYIN_PREFIX = 2
-const RANK_PINYIN_CONTAINS = 3
-const RANK_PINYIN_INITIALS = 4
-const RANK_LIST = 5
+const RANK_POLICY = 2
+const RANK_LIST = 3
 
 interface FragmentMatcher {
   readonly fragment: string
   readonly loweredFragment: string
-  readonly pinyin: string | undefined
   readonly acceptsHidden: boolean
 }
 
@@ -81,64 +85,156 @@ function createFragmentMatcher(fragment: string): FragmentMatcher {
   return {
     fragment,
     loweredFragment: fragment.toLowerCase(),
-    pinyin: pinyinTerm(fragment),
     acceptsHidden: fragment.startsWith('.'),
   }
 }
 
-/** Per-directory bounded pinyin cache; callers keep their matcher across awaits. */
-interface DirectoryPinyinCache {
-  forDirectory(dir: string): PinyinMatcher
+/** 每个实例只保留最近一个目录的空对象 owner；切换目录后旧 owner 可随策略 WeakMap 回收。 */
+interface DirectoryOwner {
+  forDirectory(dir: string): object
   clear(): void
 }
 
-function createDirectoryPinyinCache(): DirectoryPinyinCache {
-  let active: { readonly dir: string; readonly matcher: PinyinMatcher } | undefined
+function createDirectoryOwner(): DirectoryOwner {
+  let active: { readonly dir: string; readonly owner: object } | undefined
   return {
     forDirectory(dir) {
-      if (active?.dir !== dir) active = { dir, matcher: new PinyinMatcher() }
-      return active.matcher
+      if (active?.dir !== dir) active = { dir, owner: {} }
+      return active.owner
     },
     clear() {
-      active?.matcher.clear()
       active = undefined
     },
   }
 }
 
-/**
- * 给目录项名称评分，返回排序等级或 undefined（不匹配）。
- *
- * 等级顺序：原文前缀 > 原文包含 > 全拼前缀 > 全拼包含 > 首字母。空 fragment
- * 时所有可见项同档并按名称排序，与原行为一致。隐藏项只在 fragment 以 `.` 开头
- * 时参与，与原规则一致。
- */
-function rankName(
-  name: string,
-  matcher: FragmentMatcher,
-  pinyinMatcher: PinyinMatcher,
-): number | undefined {
-  if (name.startsWith('.') && !matcher.acceptsHidden) return undefined
-  if (matcher.fragment === '') return RANK_LIST
-  const loweredName = name.toLowerCase()
-  if (loweredName.startsWith(matcher.loweredFragment)) return RANK_LITERAL_PREFIX
-  if (loweredName.includes(matcher.loweredFragment)) return RANK_LITERAL_CONTAINS
-  if (matcher.pinyin === undefined) return undefined
-  const hit = pinyinMatcher.matchTerm(name, matcher.pinyin)
-  if (hit === undefined) return undefined
-  if (hit.kind === 'initials') return RANK_PINYIN_INITIALS
-  return hit.prefix ? RANK_PINYIN_PREFIX : RANK_PINYIN_CONTAINS
+interface PolicySession {
+  score(name: string): number | undefined
 }
 
-/** 祖先目录推导（browse-only）沿用原有字面包含匹配，并追加末段拼音匹配。 */
+interface PolicyRuntime {
+  readonly ctx?: HostContextLike
+  readonly owners: DirectoryOwner
+  readonly warn: (message: string) => void
+}
+
+/**
+ * 每个外部查询调用一次同步策略事件；未注册或未认领返回 undefined。
+ * 事件或评分异常由调用方回退到原文基线，诊断不记录查询内容。
+ */
+function openSearchPolicy(
+  runtime: PolicyRuntime | undefined,
+  dir: string,
+  query: string,
+): PolicySession | undefined {
+  if (runtime === undefined) return undefined
+  const bail = runtime.ctx?.bail
+  if (typeof bail !== 'function') return undefined
+  const request: ReferenceSearchPolicyRequest = {
+    kind: 'external',
+    query,
+    owner: runtime.owners.forDirectory(dir),
+    limit: POLICY_LIMIT,
+  }
+  let raw: unknown
+  try {
+    raw = bail.call(runtime.ctx, POLICY_EVENT, request)
+  } catch {
+    runtime.warn('reference/search-policy dispatch failed')
+    return undefined
+  }
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const score = (raw as ReferenceSearchPolicy).score
+  if (typeof score !== 'function') return undefined
+  return {
+    score(name: string): number | undefined {
+      const value = score.call(raw, name)
+      return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+    },
+  }
+}
+
+interface CandidateEntry {
+  readonly name: string
+  readonly kind: FileReferenceCandidateLike['kind']
+  readonly path: string
+}
+
+interface RankedCandidate extends CandidateEntry {
+  readonly rank: number
+  readonly score: number
+}
+
+function compareCandidates(a: RankedCandidate, b: RankedCandidate): number {
+  if (a.rank !== b.rank) return a.rank - b.rank
+  if (a.rank === RANK_POLICY && a.score !== b.score) return b.score - a.score
+  if (a.name < b.name) return -1
+  if (a.name > b.name) return 1
+  return 0
+}
+
+function rankCandidates(
+  entries: readonly CandidateEntry[],
+  matcher: FragmentMatcher,
+  policy: PolicySession | undefined,
+): RankedCandidate[] {
+  const ranked: RankedCandidate[] = []
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') && !matcher.acceptsHidden) continue
+    if (matcher.fragment === '') {
+      ranked.push({ ...entry, rank: RANK_LIST, score: 0 })
+      continue
+    }
+    const loweredName = entry.name.toLowerCase()
+    const literal = loweredName.startsWith(matcher.loweredFragment)
+      ? RANK_LITERAL_PREFIX
+      : loweredName.includes(matcher.loweredFragment)
+        ? RANK_LITERAL_CONTAINS
+        : undefined
+    if (literal !== undefined) {
+      // 原文字面已命中时无需策略评分；隐藏项浏览也不交给策略。
+      ranked.push({ ...entry, rank: literal, score: 0 })
+      continue
+    }
+    if (policy === undefined || matcher.acceptsHidden || entry.name.startsWith('.')) continue
+    const policyScore = policy.score(entry.name)
+    if (policyScore !== undefined) ranked.push({ ...entry, rank: RANK_POLICY, score: policyScore })
+  }
+  ranked.sort(compareCandidates)
+  return ranked
+}
+
+/** 策略评分抛错时丢弃已得命中并整次回退原文基线；诊断不记录名称或查询。 */
+function rankEntries(
+  entries: readonly CandidateEntry[],
+  matcher: FragmentMatcher,
+  policy: PolicySession | undefined,
+  warn: (message: string) => void,
+): RankedCandidate[] {
+  if (policy === undefined) return rankCandidates(entries, matcher, undefined)
+  try {
+    return rankCandidates(entries, matcher, policy)
+  } catch {
+    warn('reference/search-policy score failed')
+    return rankCandidates(entries, matcher, undefined)
+  }
+}
+
+/** 祖先目录推导（browse-only）：原文包含匹配优先，未命中时交给策略评分。 */
 function matchesBrowseChild(
   child: string,
   matcher: FragmentMatcher,
-  pinyinMatcher: PinyinMatcher,
+  policy: PolicySession | undefined,
+  warn: (message: string) => void,
 ): boolean {
   if (child.toLowerCase().includes(matcher.loweredFragment)) return true
-  if (matcher.pinyin === undefined) return false
-  return pinyinMatcher.matchTerm(child, matcher.pinyin) !== undefined
+  if (policy === undefined || matcher.acceptsHidden || child.startsWith('.')) return false
+  try {
+    return policy.score(child) !== undefined
+  } catch {
+    warn('reference/search-policy score failed')
+    return false
+  }
 }
 
 function splitQuery(expanded: string, home: string): { dir: string; fragment: string } {
@@ -146,20 +242,11 @@ function splitQuery(expanded: string, home: string): { dir: string; fragment: st
   return { dir: dirname(expanded), fragment: basename(expanded) }
 }
 
-function sortCandidates(scored: ScoredCandidate[]): void {
-  scored.sort((a, b) => {
-    if (a.rank !== b.rank) return a.rank - b.rank
-    if (a.name < b.name) return -1
-    if (a.name > b.name) return 1
-    return 0
-  })
-}
-
-async function listExternalWithMatcher(
+async function listExternalCandidates(
   query: string,
   signal: AbortSignal,
-  pinyinCache: DirectoryPinyinCache,
-  maxResults = DEFAULT_MAX_RESULTS,
+  runtime: PolicyRuntime | undefined,
+  maxResults: number,
 ): Promise<FileReferenceCandidateLike[]> {
   if (signal.aborted) return []
   signal.throwIfAborted()
@@ -168,7 +255,8 @@ async function listExternalWithMatcher(
   const home = homedir()
   const { dir, fragment } = splitQuery(expandSpecial(query, home), home)
   const matcher = createFragmentMatcher(fragment)
-  const pinyinMatcher = pinyinCache.forDirectory(dir)
+  const policy = openSearchPolicy(runtime, dir, fragment)
+  const warn = runtime?.warn ?? (() => undefined)
 
   let entries: Dirent[]
   try {
@@ -178,13 +266,11 @@ async function listExternalWithMatcher(
     return []
   }
 
-  const scored: ScoredCandidate[] = []
-
+  const candidates: CandidateEntry[] = []
   for (const dirent of entries) {
     if (signal.aborted) return []
     const name = dirent.name
-    const rank = rankName(name, matcher, pinyinMatcher)
-    if (rank === undefined) continue
+    if (name.startsWith('.') && !matcher.acceptsHidden) continue
 
     let kind: FileReferenceCandidateLike['kind'] | null = null
     if (dirent.isDirectory()) {
@@ -202,11 +288,11 @@ async function listExternalWithMatcher(
     }
     if (kind === null) continue
 
-    scored.push({ path: join(dir, name), kind, name, rank })
+    candidates.push({ path: join(dir, name), kind, name })
   }
 
-  sortCandidates(scored)
-  return scored.slice(0, maxResults).map(({ path, kind }) => ({ path, kind }))
+  const ranked = rankEntries(candidates, matcher, policy, warn)
+  return ranked.slice(0, maxResults).map(({ path, kind }) => ({ path, kind }))
 }
 
 /**
@@ -226,7 +312,7 @@ export async function listExternal(
   signal: AbortSignal,
   maxResults = DEFAULT_MAX_RESULTS,
 ): Promise<FileReferenceCandidateLike[]> {
-  return listExternalWithMatcher(query, signal, createDirectoryPinyinCache(), maxResults)
+  return listExternalCandidates(query, signal, undefined, maxResults)
 }
 
 function isWithin(root: string, path: string): boolean {
@@ -251,7 +337,7 @@ async function canonicalDirectory(path: string): Promise<Stats | undefined> {
 }
 
 function sameDirectory(a: Stats | undefined, b: Stats): boolean {
-  return a?.dev === b.dev && a.ino === b.ino
+  return a?.dev === b.dev && a?.ino === b.ino
 }
 
 async function readScopedRows(
@@ -260,22 +346,22 @@ async function readScopedRows(
   matcher: FragmentMatcher,
   excluded: ReadonlySet<string>,
   signal: AbortSignal,
-  pinyinMatcher: PinyinMatcher,
+  policy: PolicySession | undefined,
+  warn: (message: string) => void,
 ): Promise<DraftExternalFileReference[]> {
   const entries = await fs.readdir(accessDir, { withFileTypes: true })
-  const scored: ScoredCandidate[] = []
+  const candidates: CandidateEntry[] = []
   for (const entry of entries) {
     if (signal.aborted) return []
     const kind = kindOf(entry)
     if (!kind || (kind === 'directory' && excluded.has(entry.name))) continue
-    const rank = rankName(entry.name, matcher, pinyinMatcher)
-    if (rank === undefined) continue
-    scored.push({ path: join(dir, entry.name), kind, name: entry.name, rank })
+    if (entry.name.startsWith('.') && !matcher.acceptsHidden) continue
+    candidates.push({ path: join(dir, entry.name), kind, name: entry.name })
   }
-  sortCandidates(scored)
+  const ranked = rankEntries(candidates, matcher, policy, warn)
 
   const result: DraftExternalFileReference[] = []
-  for (const { path, kind, name } of scored) {
+  for (const { path, kind, name } of ranked) {
     if (signal.aborted || result.length === DEFAULT_MAX_RESULTS) break
     const entry = await fs.lstat(join(accessDir, name)).catch(() => undefined)
     if (entry && kindOf(entry) === kind) result.push({ path, kind })
@@ -287,8 +373,9 @@ async function listScopedExternal(
   query: string,
   signal: AbortSignal,
   { root, excludedDirectories }: DraftExternalWorkspace,
-  pinyinCache: DirectoryPinyinCache,
+  runtime: PolicyRuntime,
 ): Promise<DraftExternalFileReference[]> {
+  if (signal.aborted) return []
   if (!isFullyQualified(root) || resolve(root) !== root || root.includes('\0')) return []
   const home = homedir()
   if (query.startsWith('~') && (!isFullyQualified(home) || (!isWithin(root, home) && !isWithin(home, root)))) {
@@ -300,17 +387,18 @@ async function listScopedExternal(
   const { dir: rawDir, fragment } = splitQuery(expanded, home)
   const dir = resolve(rawDir)
   const matcher = createFragmentMatcher(fragment)
-  const pinyinMatcher = pinyinCache.forDirectory(dir)
   if (!isWithin(root, dir)) {
     if (!isWithin(dir, root)) return []
     const child = relative(dir, root).split(sep)[0]
-    return matchesBrowseChild(child, matcher, pinyinMatcher)
+    const policy = openSearchPolicy(runtime, dir, fragment)
+    return matchesBrowseChild(child, matcher, policy, runtime.warn)
       ? [{ path: join(dir, child), kind: 'directory', browseOnly: true }]
       : []
   }
 
   const excluded = new Set(excludedDirectories)
   if (relative(root, dir).split(sep).some((segment) => excluded.has(segment))) return []
+  const policy = openSearchPolicy(runtime, dir, fragment)
 
   try {
     const rootBefore = await canonicalDirectory(root)
@@ -327,7 +415,7 @@ async function listScopedExternal(
       const accessDir = handle ? `/proc/self/fd/${handle.fd}` : dir
       if (handle && (!sameDirectory(await handle.stat(), dirBefore) || await fs.realpath(accessDir) !== dir)) return []
       if (signal.aborted) return []
-      rows = await readScopedRows(accessDir, dir, matcher, excluded, signal, pinyinMatcher)
+      rows = await readScopedRows(accessDir, dir, matcher, excluded, signal, policy, runtime.warn)
     } finally {
       await handle?.close()
     }
@@ -346,12 +434,19 @@ export type SettingsReader = () => { enabled: boolean }
 /** Register the Host-only provider with the plugin fiber as its owner. */
 export function provideDraftExternalFileReferences(ctx: HostContextLike, readSettings: SettingsReader): void {
   if (!ctx.provide) return
-  const pinyinCache = createDirectoryPinyinCache()
+  const owners = createDirectoryOwner()
+  const warned = new Set<string>()
+  const warn = (message: string): void => {
+    if (warned.has(message)) return
+    warned.add(message)
+    ctx.logger?.warn?.(`[dsh-at-enhancement] ${message}`)
+  }
   let active = true
   ctx.effect?.(() => () => {
     active = false
-    pinyinCache.clear()
+    owners.clear()
   }, 'dsh-at-enhancement draft listing lifetime')
+  const runtime: PolicyRuntime = { ctx, owners, warn }
   const service: DraftExternalFileReferences = {
     async list(query, signal, workspace) {
       if (!active || !readSettings().enabled || !isExternalQuery(query) || query.includes('\0')) return undefined
@@ -359,9 +454,9 @@ export function provideDraftExternalFileReferences(ctx: HostContextLike, readSet
       let results: DraftExternalFileReference[]
       if (workspace === undefined) {
         if (!isFullyQualified(expandSpecial(query))) return undefined
-        results = await listExternalWithMatcher(query, signal, pinyinCache)
+        results = await listExternalCandidates(query, signal, runtime, DEFAULT_MAX_RESULTS)
       } else {
-        results = await listScopedExternal(query, signal, workspace, pinyinCache)
+        results = await listScopedExternal(query, signal, workspace, runtime)
       }
       if (!active || !readSettings().enabled) return undefined
       return signal.aborted ? [] : results
@@ -381,12 +476,14 @@ export interface FileReferencesWrapper {
  * @param base - 宿主 provider（`LocalFileReferenceService` 等）。
  * @param readSettings - 设置读取器；每次调用 `list` 时求值。
  * @param warn - 可选告警回调（同一消息由调用方去重）。
+ * @param ctx - 宿主上下文；提供 `bail` 时消费可选搜索策略事件。
  * @returns `restore()`；若该实例已被包装过则返回空实现（防双包）。
  */
 export function wrapFileReferences(
   base: FileReferenceServiceLike,
   readSettings: SettingsReader,
   warn?: (message: string) => void,
+  ctx?: HostContextLike,
 ): FileReferencesWrapper {
   const target = base as unknown as Record<PropertyKey, unknown>
   if (target[WRAPPED] === true) {
@@ -397,7 +494,8 @@ export function wrapFileReferences(
   const originalMethod = base.list
   const original = originalMethod.bind(base)
   const hadOwnList = Object.prototype.hasOwnProperty.call(base, 'list')
-  const pinyinCache = createDirectoryPinyinCache()
+  const owners = createDirectoryOwner()
+  const runtime: PolicyRuntime = { ctx, owners, warn: warn ?? (() => undefined) }
 
   const wrapped = async (
     agent: unknown,
@@ -410,13 +508,11 @@ export function wrapFileReferences(
     let baseResults: FileReferenceCandidateLike[] = []
     try {
       baseResults = await original(agent, query, signal)
-    } catch (error) {
-      warn?.(
-        `host fileReferences.list failed for external query ${JSON.stringify(query)}: ${String(error)}`,
-      )
+    } catch {
+      warn?.('host fileReferences.list failed for external query')
     }
 
-    const external = await listExternalWithMatcher(query, signal, pinyinCache)
+    const external = await listExternalCandidates(query, signal, runtime, DEFAULT_MAX_RESULTS)
     const merged: FileReferenceCandidateLike[] = []
     const seen = new Set<string>()
     for (const candidate of [...baseResults, ...external]) {
@@ -448,7 +544,7 @@ export function wrapFileReferences(
       } catch {
         /* ignore */
       }
-      pinyinCache.clear()
+      owners.clear()
     },
   }
 }
@@ -503,7 +599,7 @@ export function mountExternalFileReferences(
         warnOnce('host fileReferences service is unavailable; external file reference browsing is bypassed')
         return
       }
-      const wrapper = wrapFileReferences(base, readSettings, warnOnce)
+      const wrapper = wrapFileReferences(base, readSettings, warnOnce, ctx)
       provider = 'active'
       return () => {
         provider = 'missing'
